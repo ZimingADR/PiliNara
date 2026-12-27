@@ -3,6 +3,7 @@ import 'dart:io' show Platform, exit;
 import 'package:PiliPlus/utils/android/bindings.g.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
 import 'package:flutter/widgets.dart' show WidgetsBinding, Size;
+import 'package:nativeapi/nativeapi.dart' as nativeapi show Size;
 import 'package:win32/win32.dart' as kernel32;
 
 abstract final class DeviceUtils {
@@ -36,4 +37,10 @@ abstract final class DeviceUtils {
       exit(0);
     }
   }
+
+  // Linux 的 workArea 不含顶栏、窗口间隙与标题栏，固定 400×720 的最小
+  // 尺寸会把窗口顶出屏幕（Wayland 平铺合成器尤其明显）。其余平台维持原行为。
+  static nativeapi.Size get desktopMinSize => Platform.isLinux
+      ? const nativeapi.Size(width: 0, height: 0)
+      : const nativeapi.Size(width: 400, height: 720);
 }

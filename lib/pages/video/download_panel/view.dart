@@ -131,7 +131,7 @@ class _DownloadPanelState extends State<DownloadPanel> {
   Widget _buildHeader() {
     final textStyle = TextStyle(color: colorScheme.onSurfaceVariant);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 0, 12),
+      padding: const .symmetric(horizontal: 16, vertical: 12),
       child: Row(
         children: [
           Text(
@@ -220,7 +220,7 @@ class _DownloadPanelState extends State<DownloadPanel> {
             ),
           ] else if (kDebugMode)
             Padding(
-              padding: const .only(left: 6, right: 16),
+              padding: const .only(left: 6),
               child: Icon(
                 Icons.wifi,
                 size: 20,
@@ -268,42 +268,62 @@ class _DownloadPanelState extends State<DownloadPanel> {
                 listController: _listController,
                 itemBuilder: (context, index) {
                   final episode = episodes[index];
-                  final hasParts =
-                      episode is ugc.EpisodeItem && episode.pages!.length > 1;
-                  Widget child = _buildItem(
+                  if (episode is ugc.EpisodeItem &&
+                      (episode.pages?.length ?? 0) > 1) {
+                    return Builder(
+                      builder: (itemContext) => Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _buildItem(
+                            index: index,
+                            hasParts: true,
+                            episode: episode,
+                            isCurrentIndex: index == widget.index,
+                            onPartsChanged: () {
+                              if (itemContext.mounted) {
+                                (itemContext as Element).markNeedsBuild();
+                              } else if (mounted) {
+                                setState(() {});
+                              }
+                            },
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 5,
+                            ),
+                            child: PagePanel(
+                              parts: episode.pages,
+                              cover: episode.arc?.pic,
+                              ugcIntroController: widget.ugcIntroController!,
+                              bvid: episode.bvid ?? IdUtils.av2bv(episode.aid!),
+                              cidSet: cidSet,
+                              onDownload: (part) {
+                                final downloaded = _onDownload(
+                                  indexInSeason: index,
+                                  episode: part,
+                                  parent: episode,
+                                );
+                                if (downloaded &&
+                                    !_hasUncachedParts(episode) &&
+                                    itemContext.mounted) {
+                                  (itemContext as Element).markNeedsBuild();
+                                }
+                                return downloaded;
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+                  return _buildItem(
                     index: index,
-                    hasParts: hasParts,
+                    hasParts: false,
                     episode: episode,
                     isCurrentIndex: index == widget.index,
                   );
-                  if (hasParts) {
-                    return Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        child,
-                        Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 5,
-                          ),
-                          child: PagePanel(
-                            parts: episode.pages,
-                            cover: episode.arc?.pic,
-                            ugcIntroController: widget.ugcIntroController!,
-                            bvid: episode.bvid ?? IdUtils.av2bv(episode.aid!),
-                            cidSet: cidSet,
-                            onDownload: (part) => _onDownload(
-                              index: index,
-                              episode: part,
-                              parent: episode,
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  }
-                  return child;
                 },
               ),
             ),
@@ -313,14 +333,78 @@ class _DownloadPanelState extends State<DownloadPanel> {
     );
   }
 
+  bool _hasUncachedParts(ugc.EpisodeItem episode) {
+    final pages = episode.pages;
+    if (pages == null) return false;
+    return pages.any((p) => p.cid != null && !cidSet.contains(p.cid));
+  }
+
+  void _onDownloadAllParts({
+    required int indexInSeason,
+    required ugc.EpisodeItem episode,
+    VoidCallback? onDownloaded,
+  }) {
+    final pages = episode.pages;
+    if (pages == null || pages.isEmpty) return;
+    final total = pages.length;
+    final uncached = pages
+        .where((p) => p.cid != null && !cidSet.contains(p.cid))
+        .length;
+    if (uncached == 0) {
+      SmartDialog.showToast('全部分P已缓存');
+      return;
+    }
+    final title = episode.title ?? '';
+    final content = uncached == total
+        ? '确定缓存「$title」的全部 $total 个分P？'
+        : '确定缓存「$title」的剩余 $uncached 个分P？（共 $total 个分P）';
+    showConfirmDialog(
+      context: context,
+      title: const Text('缓存全部分P'),
+      content: Text(content),
+      onConfirm: () {
+        if (_onDownload(
+          indexInSeason: indexInSeason,
+          episode: episode,
+          isDownloadAll: true,
+        )) {
+          onDownloaded?.call();
+        }
+      },
+    );
+  }
+
   @pragma('vm:notify-debugger-on-exception')
   bool _onDownload({
-    required int index,
+    required int indexInSeason,
     required ugc.BaseEpisodeItem episode,
     bool isFromList = false,
     bool isDownloadAll = false,
     ugc.EpisodeItem? parent,
   }) {
+    if (episode is ugc.EpisodeItem) {
+      final pages = episode.pages;
+      if (pages != null && pages.length > 1) {
+        if (isFromList && kDebugMode) {
+          SmartDialog.showToast('hasParts');
+        }
+        if (isDownloadAll) {
+          bool downloadedAny = false;
+          for (int i = 0; i < pages.length; i++) {
+            if (_onDownload(
+              indexInSeason: indexInSeason,
+              episode: pages[i],
+              parent: episode,
+            )) {
+              downloadedAny = true;
+            }
+          }
+          return downloadedAny;
+        }
+        return false;
+      }
+    }
+
     final cid = episode.cid;
     // on download
     if (cid == null) {
@@ -335,32 +419,11 @@ class _DownloadPanelState extends State<DownloadPanel> {
       return false;
     }
 
-    if (episode is ugc.EpisodeItem) {
-      final pages = episode.pages!;
-      if (pages.length > 1) {
-        if (isFromList && kDebugMode) {
-          SmartDialog.showToast('hasParts');
-        }
-        if (isDownloadAll) {
-          for (int i = 0; i < pages.length; i++) {
-            _onDownload(
-              index: i,
-              episode: pages[i],
-              parent: episode,
-            );
-          }
-          return true;
-        }
-        return false;
-      }
-    }
-
     try {
       final seasonInfo = _seasonInfo(episode, parent);
       switch (episode) {
         case Part part:
           _downloadService.downloadVideo(
-            index: index,
             page: part,
             videoDetail: parent == null ? widget.videoDetail : null,
             videoArc: parent,
@@ -371,7 +434,6 @@ class _DownloadPanelState extends State<DownloadPanel> {
           break;
         case ugc.EpisodeItem episode:
           _downloadService.downloadVideo(
-            index: index,
             page: episode.pages!.first,
             videoDetail: null,
             videoArc: episode,
@@ -382,7 +444,7 @@ class _DownloadPanelState extends State<DownloadPanel> {
           break;
         case pgc.EpisodeItem episode:
           _downloadService.downloadBangumi(
-            index: index,
+            index: indexInSeason,
             pgcItem: widget.pgcItem!,
             episode: episode,
             quality: _quality,
@@ -404,6 +466,7 @@ class _DownloadPanelState extends State<DownloadPanel> {
     required bool hasParts,
     required bool isCurrentIndex,
     required ugc.BaseEpisodeItem episode,
+    VoidCallback? onPartsChanged,
   }) {
     late String title;
     num? duration;
@@ -468,8 +531,16 @@ class _DownloadPanelState extends State<DownloadPanel> {
               type: MaterialType.transparency,
               child: InkWell(
                 onTap: () {
+                  if (hasParts && episode is ugc.EpisodeItem) {
+                    _onDownloadAllParts(
+                      indexInSeason: index,
+                      episode: episode,
+                      onDownloaded: onPartsChanged,
+                    );
+                    return;
+                  }
                   if (_onDownload(
-                    index: index,
+                    indexInSeason: index,
                     episode: episode,
                     isFromList: true,
                   )) {
@@ -578,7 +649,27 @@ class _DownloadPanelState extends State<DownloadPanel> {
                                 ),
                               ],
                             ),
-                            if (!hasParts && cidSet.contains(cid))
+                            if (hasParts && episode is ugc.EpisodeItem)
+                              Positioned(
+                                bottom: 0,
+                                right: 0,
+                                child: _hasUncachedParts(episode)
+                                    ? Icon(
+                                        size: 16,
+                                        color: colorScheme.outline.withValues(
+                                          alpha: 0.8,
+                                        ),
+                                        Icons.download_outlined,
+                                      )
+                                    : Icon(
+                                        size: 13,
+                                        color: colorScheme.secondary.withValues(
+                                          alpha: 0.8,
+                                        ),
+                                        FontAwesomeIcons.circleDown,
+                                      ),
+                              )
+                            else if (!hasParts && cidSet.contains(cid))
                               Positioned(
                                 bottom: 0,
                                 right: 0,
@@ -621,7 +712,7 @@ class _DownloadPanelState extends State<DownloadPanel> {
                 onConfirm: () {
                   for (int i = 0; i < widget.episodes.length; i++) {
                     _onDownload(
-                      index: i,
+                      indexInSeason: i,
                       episode: widget.episodes[i],
                       isDownloadAll: true,
                     );

@@ -66,7 +66,7 @@ class UgcIntroPanel extends StatefulWidget {
   final Function showAiBottomSheet;
   final VoidCallback showAiChatBottomSheet;
   final ShowEpisodes showEpisodes;
-  final ValueChanged<int?> onShowMemberPage;
+  final ValueChanged<int> onShowMemberPage;
   final bool isPortrait;
   final bool isHorizontal;
 
@@ -111,11 +111,12 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
           final isLoading = videoDetail.bvid == null;
           return SliverToBoxAdapter(
             child: GestureDetector(
-              onTap: () {
-                if (isLoading) return;
-                feedBack();
-                introController.expand.toggle();
-              },
+              onTap: isLoading
+                  ? null
+                  : () {
+                      feedBack();
+                      introController.expand.toggle();
+                    },
               child: TranslucentColumn(
                 crossAxisAlignment: .start,
                 children: [
@@ -531,12 +532,13 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
               text: !isLoading ? NumUtils.numFormat(stat!.favorite) : null,
             ),
           ),
-          ActionItem(
-            icon: const Icon(CustomIcons.download),
-            onTap: () => videoDetailCtr.onDownload(context),
-            text: '缓存',
-            semanticsLabel: '缓存',
-          ),
+          if (Pref.showCacheBtn)
+            ActionItem(
+              icon: const Icon(CustomIcons.download),
+              onTap: () => videoDetailCtr.onDownload(context),
+              text: '缓存',
+              semanticsLabel: '缓存',
+            ),
           Obx(
             () => ActionItem(
               icon: const Icon(FontAwesomeIcons.clock),
@@ -796,7 +798,7 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
         if (item.mid == ownerMid &&
             !isPortrait &&
             introController.horizontalMemberPage) {
-          widget.onShowMemberPage(ownerMid);
+          widget.onShowMemberPage(ownerMid!);
         } else {
           onTap();
         }

@@ -104,6 +104,7 @@ class PlayerFocus extends StatelessWidget {
   }
 
   bool _handleKey(BuildContext context, KeyEvent event) {
+    if (plPlayerController.editingFullscreenLayout) return false;
     final key = event.logicalKey;
 
     final isKeyQ = key == LogicalKeyboardKey.keyQ;
@@ -141,6 +142,8 @@ class PlayerFocus extends StatelessWidget {
         if (event is KeyDownEvent) {
           if (hasPlayer) {
             plPlayerController
+              ..hidePreviewIfNeeded()
+              ..seekPosition.value = plPlayerController.position.value
               ..longPressTimer?.cancel()
               ..longPressTimer = Timer.periodic(
                 const Duration(milliseconds: 200),
@@ -237,7 +240,6 @@ class PlayerFocus extends StatelessWidget {
             plPlayerController.setVolumeCapped(
               plPlayerController.videoPlayerController,
               isMuted ? 0 : plPlayerController.volume.value,
-              reapplyFilters: plPlayerController.applyAudioNormalization,
             );
             plPlayerController.isMuted = isMuted;
             SmartDialog.showToast('${isMuted ? '' : '取消'}静音');

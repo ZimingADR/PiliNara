@@ -1,7 +1,8 @@
 import 'dart:math' as math;
 
 import 'package:PiliPlus/models/video/play/url.dart' show Volume;
-import 'package:flutter/foundation.dart' show VoidCallback;
+import 'package:PiliPlus/utils/volume_boost.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:media_kit/media_kit.dart' show Player;
 
 class LoudnessActiveSummary {
@@ -323,15 +324,9 @@ enum AudioNormalization {
     }
   }
 
-  /// 计算 >100% 播放器音量时的无削波增强滤镜（使用三次方曲线，与 mpv 原生手感一致）。
-  static String? buildVolumeBoostFilter(double volumeFactor) {
-    if (volumeFactor <= 1.0) return null;
-    final db = (60 * math.log(volumeFactor) / math.ln10 * 2).round() / 2;
-    final gain = math.pow(10, db / 20).toDouble().clamp(1.0, 64.0);
-    return 'alimiter=level_in=${gain.toStringAsFixed(3)}:limit=1:level=0';
-  }
+  static const String normFilterLabel = 'pilinara_audio_norm';
 
-  /// 构建仅包含音量均衡部分的原始滤镜串（不含 `lavfi=[...]` 外壳及超 100% 音量增益）。
+  /// 构建仅包含音量均衡部分的原始滤镜串（不含 `lavfi=[...]` 外壳）。
   static String buildNormalizationStages({
     required String config,
     int targetLufs = defaultTargetLufs,
@@ -367,8 +362,11 @@ enum AudioNormalization {
     return parsed;
   }
 
-  /// 构建直接下发给 mpv `setProperty('af', ...)` 的完整滤镜字符串。
-  /// 同时合成音量均衡链与 >100% 播放器音量抗削波放大链，互不覆盖。
+  /// 构建仅包含音量均衡链的 mpv 滤镜串（`''` 或 `lavfi=[...]`）。
+  ///
+  /// >100% 音量增益由上游 [VolumeBoost] 以独立命名滤镜 `@pilinara_volume_boost`
+  /// 维护，两者在 mpv `--af` 列表中按 `@pilinara_audio_norm` 在前、
+  /// `@pilinara_volume_boost` 在后的顺序独立共存。
   static String buildMpvAfFilter({
     required String config,
     int targetLufs = defaultTargetLufs,
@@ -376,7 +374,6 @@ enum AudioNormalization {
     Volume? volume,
     String fallbackConfig = disableCode,
     bool isLive = false,
-    double volumeFactor = 1.0,
   }) {
     final normStages = buildNormalizationStages(
       config: config,
@@ -386,21 +383,19 @@ enum AudioNormalization {
       fallbackConfig: fallbackConfig,
       isLive: isLive,
     );
-    final boostStage = buildVolumeBoostFilter(volumeFactor);
 
-    if (normStages.isEmpty && boostStage == null) {
+    if (normStages.isEmpty) {
       return '';
     }
-    if (normStages.isEmpty) {
-      return boostStage!;
-    }
     if (normStages.startsWith('lavfi=')) {
-      return boostStage == null ? normStages : '$normStages,$boostStage';
+      return normStages;
     }
-    final combined =
-        boostStage == null ? normStages : '$normStages,$boostStage';
-    return 'lavfi=[$combined]';
+    return 'lavfi=[$normStages]';
   }
+
+  /// 将滤镜串包装为带 `@pilinara_audio_norm` 标签的 mpv `af` 条目。
+  static String formatLabeledAfFilter(String normFilter) =>
+      '@$normFilterLabel:$normFilter';
 
   static LoudnessActiveSummary describeActiveState({
     required String config,
@@ -447,29 +442,100 @@ enum AudioNormalization {
   }
 }
 
+typedef MpvCommandRunner = Future<int> Function(List<String> command);
+
+/// 管理独立的 `@pilinara_audio_norm` mpv 命名音频滤镜条目，
+/// 与上游 [VolumeBoost] 管理的 `@pilinara_volume_boost` 互不覆盖。
+class LabeledAudioNormFilter {
+  LabeledAudioNormFilter({
+    this.label = AudioNormalization.normFilterLabel,
+  });
+
+  final String label;
+  String? _attachedFilter;
+  String _targetFilter = '';
+  Future<void> _update = Future.value();
+
+  String? get attachedFilter => _attachedFilter;
+
+  void reset() {
+    _attachedFilter = null;
+    _targetFilter = '';
+  }
+
+  Future<void> apply(
+    String filter, {
+    required MpvCommandRunner runCommand,
+    bool Function()? isDisposed,
+  }) {
+    _targetFilter = filter.trim();
+    final previous = _update;
+    return _update = () async {
+      try {
+        await previous;
+      } catch (_) {}
+      if (isDisposed?.call() ?? false) return;
+
+      final target = _targetFilter;
+      if (target.isEmpty) {
+        if (_attachedFilter == null) return;
+        final result = await runCommand(['af', 'remove', '@$label']);
+        if (result < 0) {
+          debugPrint(
+            'AudioNormalization: af remove @$label returned $result; clearing state',
+          );
+        }
+        _attachedFilter = null;
+        return;
+      }
+
+      if (_attachedFilter == target) return;
+      final labeled = '@$label:$target';
+
+      int result;
+      if (_attachedFilter != null) {
+        // 已挂载时用 af add 原地替换，保持在 @pilinara_volume_boost 之前且无重复标签。
+        result = await runCommand(['af', 'add', labeled]);
+        if (result < 0) {
+          await runCommand(['af', 'remove', '@$label']);
+          _attachedFilter = null;
+          result = await runCommand(['af', 'pre', labeled]);
+        }
+      } else {
+        // 首次挂载用 af pre 置于链首，确保音量均衡先于 >100% 音量增益执行。
+        result = await runCommand(['af', 'pre', labeled]);
+        if (result < 0) {
+          await runCommand(['af', 'remove', '@$label']);
+          _attachedFilter = null;
+          result = await runCommand(['af', 'pre', labeled]);
+        }
+      }
+
+      if (result >= 0) {
+        _attachedFilter = target;
+      } else {
+        debugPrint(
+          'AudioNormalization: failed to apply @$label ($result)',
+        );
+      }
+    }();
+  }
+}
+
 mixin AudioNormalizationMixin {
-  Player? _afPlayer;
-  String? _lastBoostAf;
-  double _volumeFactor = 1.0;
-  String _cachedNormConfig = AudioNormalization.disableCode;
-  int _cachedTargetLufs = AudioNormalization.defaultTargetLufs;
-  int _cachedStrength = AudioNormalization.defaultStrength;
-  Volume? _cachedVolume;
-  String _cachedFallbackConfig = AudioNormalization.disableCode;
-  bool _cachedIsLive = false;
-  Future<void> _volumeUpdate = Future.value();
+  Player? _normPlayer;
+  final LabeledAudioNormFilter _normFilter = LabeledAudioNormFilter();
 
-  double get currentVolumeFactor => _volumeFactor;
-
-  /// 运行时由 [applyCombinedAudioFilters] 统一通过 mpv `af` 下发，不在打开媒体时重复写入 `lavfi-complex`。
+  /// 运行时由 [applyNormalizationFilter] 通过命名滤镜 `@pilinara_audio_norm` 下发，
+  /// 不在打开媒体时重复写入 `lavfi-complex`。
   Map<String, String>? audioFilterExtras(
     Volume? volume, {
     Map<String, String>? map,
   }) => map;
 
-  /// 将当前的「音量均衡配置 + 超过 100% 的防削波增益」合成为同一条 `af` 滤镜下发，
-  /// 避免调整音量与调节音量均衡互相覆盖。
-  void applyCombinedAudioFilters(
+  /// 将音量均衡链作为独立的 `@pilinara_audio_norm` 条目挂载到 mpv `--af` 链首，
+  /// 不使用 `setProperty('af', ...)`，避免覆盖上游 [VolumeBoost] 的 `@pilinara_volume_boost`。
+  Future<void> applyNormalizationFilter(
     Player? player, {
     required String config,
     required int targetLufs,
@@ -478,68 +544,29 @@ mixin AudioNormalizationMixin {
     required String fallbackConfig,
     bool isLive = false,
   }) {
-    _cachedNormConfig = config;
-    _cachedTargetLufs = targetLufs;
-    _cachedStrength = strength;
-    _cachedVolume = volume;
-    _cachedFallbackConfig = fallbackConfig;
-    _cachedIsLive = isLive;
-
-    if (player == null) return;
-    _afPlayer = player;
-    _lastBoostAf = AudioNormalization.buildVolumeBoostFilter(_volumeFactor);
-    final nextAf = AudioNormalization.buildMpvAfFilter(
+    if (player == null || player.disposed) return Future.value();
+    if (!identical(_normPlayer, player)) {
+      _normPlayer = player;
+      _normFilter.reset();
+    }
+    final nextFilter = AudioNormalization.buildMpvAfFilter(
       config: config,
       targetLufs: targetLufs,
       strength: strength,
       volume: volume,
       fallbackConfig: fallbackConfig,
       isLive: isLive,
-      volumeFactor: _volumeFactor,
     );
-    try {
-      player.setProperty('af', nextAf);
-    } catch (_) {}
+    return _normFilter.apply(
+      nextFilter,
+      runCommand: player.commandWithResult,
+      isDisposed: () => player.disposed || !identical(_normPlayer, player),
+    );
   }
 
-  /// 上游防削波音量控制（[volume] 为线性倍数，1.0 即 100%）：
-  /// mpv `volume` 恒 <= 100，>100% 的增益安全合入 `af` 尾部，绝不破坏已激活的音量均衡链。
-  Future<void>? setVolumeCapped(
-    Player? player,
-    double volume, {
-    VoidCallback? reapplyFilters,
-  }) {
-    assert(volume >= 0);
+  /// [volume] 为播放器音量倍数，1.0 即 100%。
+  Future<void>? setVolumeCapped(Player? player, double volume) {
     if (player == null) return null;
-    final previous = _volumeUpdate;
-    return _volumeUpdate = () async {
-      try {
-        await previous;
-      } catch (_) {}
-      if (!identical(_afPlayer, player)) {
-        _afPlayer = player;
-        _lastBoostAf = null;
-      }
-      _volumeFactor = volume;
-      final nextBoostAf = AudioNormalization.buildVolumeBoostFilter(volume);
-      final boostChanged = _lastBoostAf != nextBoostAf;
-      await player.setVolume(volume <= 1 ? volume * 100 : 100);
-      if (boostChanged) {
-        _lastBoostAf = nextBoostAf;
-        if (reapplyFilters != null) {
-          reapplyFilters();
-        } else {
-          applyCombinedAudioFilters(
-            player,
-            config: _cachedNormConfig,
-            targetLufs: _cachedTargetLufs,
-            strength: _cachedStrength,
-            volume: _cachedVolume,
-            fallbackConfig: _cachedFallbackConfig,
-            isLive: _cachedIsLive,
-          );
-        }
-      }
-    }();
+    return VolumeBoost.setVolume(player, volume);
   }
 }

@@ -21,21 +21,13 @@ Volume _makeVolume({
 
 void main() {
   group('AudioNormalization (Upgraded BewlyCat Engine)', () {
-    test('禁用模式返回空字符串以便清空 mpv af 属性，但仍保留 >100% 防削波增益', () {
+    test('禁用模式返回空字符串以便移除 @pilinara_audio_norm 命名滤镜', () {
       expect(
         AudioNormalization.buildMpvAfFilter(
           config: AudioNormalization.disableCode,
           volume: _makeVolume(),
         ),
         isEmpty,
-      );
-      expect(
-        AudioNormalization.buildMpvAfFilter(
-          config: AudioNormalization.disableCode,
-          volume: _makeVolume(),
-          volumeFactor: 2.0,
-        ),
-        contains('alimiter=level_in='),
       );
       expect(AudioNormalization.isEnabledConfig('0'), isFalse);
       expect(AudioNormalization.isEnabledConfig('bewly'), isTrue);
@@ -74,24 +66,19 @@ void main() {
       expect(baseGain, -7.0);
     });
 
-    test('>100% 音量增益与音量均衡滤镜组合输出于同一 af 链且互不覆盖', () {
+    test('命名滤镜格式仅包装 @pilinara_audio_norm，不干涉 VolumeBoost 标签', () {
       final af = AudioNormalization.buildMpvAfFilter(
         config: AudioNormalization.bewlyCode,
         targetLufs: -18,
         strength: 75,
         volume: _makeVolume(measuredI: -22.0),
-        volumeFactor: 1.5,
       );
 
-      expect(af, startsWith('lavfi=[alimiter=level_in='));
-      expect(af, contains('dynaudnorm='));
-      expect(
-        af,
-        contains(
-          'alimiter=limit=0.89125:attack=5:release=80:level=0:latency=1,alimiter=level_in=',
-        ),
-      );
-      expect(af.contains('asc_coeff'), isFalse);
+      final labeled = AudioNormalization.formatLabeledAfFilter(af);
+      expect(labeled, startsWith('@pilinara_audio_norm:lavfi=[alimiter=level_in='));
+      expect(labeled, contains('dynaudnorm='));
+      expect(labeled.contains('pilinara_volume_boost'), isFalse);
+      expect(labeled.contains('asc_coeff'), isFalse);
     });
 
     test('过轻/过响视频预增益严格钳制在 [-18 dB, +10 dB] 安全区间', () {
@@ -234,6 +221,104 @@ void main() {
         ),
         '当前:「智能音量平衡」· 目标 -18 LUFS · 强度 75%',
       );
+    });
+  });
+
+  group('LabeledAudioNormFilter', () {
+    test('首次挂载用 af pre，更新用 af add 原地替换，禁用仅 remove 自身标签', () async {
+      final calls = <List<String>>[];
+      final filter = LabeledAudioNormFilter();
+
+      Future<int> runner(List<String> cmd) async {
+        calls.add(cmd);
+        return 0;
+      }
+
+      // 首次挂载 -> af pre 置于 @pilinara_volume_boost 之前
+      await filter.apply('lavfi=[f1]', runCommand: runner);
+      expect(calls, [
+        ['af', 'pre', '@pilinara_audio_norm:lavfi=[f1]'],
+      ]);
+      expect(filter.attachedFilter, 'lavfi=[f1]');
+
+      // 相同滤镜 -> no-op
+      await filter.apply('lavfi=[f1]', runCommand: runner);
+      expect(calls.length, 1);
+
+      // 更新滤镜 -> af add 原地替换保持位置
+      await filter.apply('lavfi=[f2]', runCommand: runner);
+      expect(calls.last, ['af', 'add', '@pilinara_audio_norm:lavfi=[f2]']);
+      expect(filter.attachedFilter, 'lavfi=[f2]');
+
+      // 关闭 -> 仅 remove @pilinara_audio_norm
+      await filter.apply('', runCommand: runner);
+      expect(calls.last, ['af', 'remove', '@pilinara_audio_norm']);
+      expect(filter.attachedFilter, isNull);
+
+      // 已关闭再次清空 -> no-op
+      await filter.apply('', runCommand: runner);
+      expect(calls.length, 3);
+    });
+
+    test('af add 失败时自动 remove 并以 af pre 重试，彻底失败后正确清空本地状态', () async {
+      final calls = <List<String>>[];
+      final filter = LabeledAudioNormFilter();
+
+      await filter.apply('lavfi=[f1]', runCommand: (cmd) async {
+        calls.add(cmd);
+        return 0;
+      });
+
+      // 模拟 add 失败 -> remove -> pre 成功
+      await filter.apply('lavfi=[f2]', runCommand: (cmd) async {
+        calls.add(cmd);
+        return cmd[1] == 'add' ? -1 : 0;
+      });
+      expect(calls.sublist(1), [
+        ['af', 'add', '@pilinara_audio_norm:lavfi=[f2]'],
+        ['af', 'remove', '@pilinara_audio_norm'],
+        ['af', 'pre', '@pilinara_audio_norm:lavfi=[f2]'],
+      ]);
+      expect(filter.attachedFilter, 'lavfi=[f2]');
+
+      // 模拟 add 与 pre 都失败 -> 状态回退为 null（因 remove 已执行）
+      calls.clear();
+      await filter.apply('lavfi=[f3]', runCommand: (cmd) async {
+        calls.add(cmd);
+        return cmd[1] == 'remove' ? 0 : -1;
+      });
+      expect(calls, [
+        ['af', 'add', '@pilinara_audio_norm:lavfi=[f3]'],
+        ['af', 'remove', '@pilinara_audio_norm'],
+        ['af', 'pre', '@pilinara_audio_norm:lavfi=[f3]'],
+      ]);
+      expect(filter.attachedFilter, isNull);
+    });
+
+    test('并发快速切换参数时合并中间目标，仅下发最新滤镜', () async {
+      final calls = <List<String>>[];
+      final filter = LabeledAudioNormFilter();
+
+      final f1 = filter.apply('lavfi=[step1]', runCommand: (cmd) async {
+        calls.add(cmd);
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        return 0;
+      });
+      final f2 = filter.apply('lavfi=[step2]', runCommand: (cmd) async {
+        calls.add(cmd);
+        return 0;
+      });
+      final f3 = filter.apply('lavfi=[step3]', runCommand: (cmd) async {
+        calls.add(cmd);
+        return 0;
+      });
+
+      await Future.wait([f1, f2, f3]);
+      // step1 与 step2 在真正执行前已被 step3 覆盖，最终仅挂载 step3
+      expect(calls, [
+        ['af', 'pre', '@pilinara_audio_norm:lavfi=[step3]'],
+      ]);
+      expect(filter.attachedFilter, 'lavfi=[step3]');
     });
   });
 }
